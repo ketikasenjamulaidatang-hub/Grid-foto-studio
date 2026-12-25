@@ -1,0 +1,6 @@
+{
+  "name": "GridFoto Studio",
+  "description": "Alat input foto otomatis ke template Excel (.xlsx) untuk dokumentasi aset FTTH (Tiang, ODC, ODP) dengan deteksi struktur multi-sheet, pratinjau pencocokan, dan generator skrip Python v3.0.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

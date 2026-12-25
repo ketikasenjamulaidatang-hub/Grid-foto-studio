@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="108" fill="#0F4C81"/>
+  <!-- Outer Spreadsheet Grid Card -->
+  <rect x="96" y="108" width="320" height="296" rx="28" fill="#FFFFFF"/>
+  <!-- Header Row -->
+  <path d="M96 136a28 28 0 0 1 28-28h264a28 28 0 0 1 28 28v52H96v-52z" fill="#3B82F6"/>
+  <!-- Grid Dividers -->
+  <rect x="206" y="188" width="12" height="216" fill="#E2E8F0"/>
+  <rect x="306" y="188" width="12" height="216" fill="#E2E8F0"/>
+  <rect x="96" y="290" width="320" height="12" fill="#E2E8F0"/>
+  <!-- Highlighted Target Photo Cell (Blue Column) -->
+  <rect x="318" y="188" width="98" height="102" fill="#2563EB"/>
+  <rect x="318" y="302" width="98" height="102" rx="0" fill="#DBEAFE"/>
+  <!-- Clean Camera / Mountain Photo Symbol inside target cell -->
+  <circle cx="348" cy="222" r="10" fill="#FFFFFF"/>
+  <path d="M328 274l24-28 16 18 14-14 24 24H328z" fill="#FFFFFF"/>
+  <!-- Row Index Marks -->
+  <rect x="132" y="232" width="40" height="16" rx="8" fill="#64748B"/>
+  <rect x="132" y="344" width="40" height="16" rx="8" fill="#64748B"/>
+  <!-- Data Value Marks -->
+  <rect x="234" y="232" width="48" height="16" rx="8" fill="#0F4C81"/>
+  <rect x="234" y="344" width="48" height="16" rx="8" fill="#0F4C81"/>
+</svg>
