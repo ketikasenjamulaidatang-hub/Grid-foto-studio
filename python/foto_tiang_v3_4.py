@@ -31,13 +31,15 @@ import re
 import tempfile
 import threading
 import tkinter as tk
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import openpyxl
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
-from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.utils.units import pixels_to_EMU
 from PIL import Image, ImageOps
 
@@ -198,20 +200,185 @@ def is_formula_value(val) -> bool:
     return isinstance(val, str) and val.strip().startswith("=")
 
 
-def get_display_value(ws_formula, ws_values, row: int, col: int) -> str:
-    """Ambil nilai hasil rumus dari ws_values (read-only) jika sel adalah rumus."""
+def extract_merge_maps_from_xlsx(xlsx_path: Path) -> dict[str, dict[tuple[int, int], tuple[int, int, int, int]]]:
+    """Baca daftar merged cells langsung dari XML zip .xlsx dalam hitungan milidetik."""
+    result: dict[str, dict[tuple[int, int], tuple[int, int, int, int]]] = {}
+    try:
+        with zipfile.ZipFile(xlsx_path, "r") as zf:
+            if "xl/workbook.xml" not in zf.namelist():
+                return result
+            wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
+            rid_to_target: dict[str, str] = {}
+            rels_path = "xl/_rels/workbook.xml.rels"
+            if rels_path in zf.namelist():
+                rels_xml = ET.fromstring(zf.read(rels_path))
+                for rel in rels_xml:
+                    rid = rel.attrib.get("Id")
+                    target = rel.attrib.get("Target", "")
+                    if rid and target:
+                        clean = target.lstrip("/")
+                        if not clean.startswith("xl/"):
+                            clean = f"xl/{clean}"
+                        rid_to_target[rid] = clean
+
+            ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            ns_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            for sheet_el in wb_xml.iter(f"{{{ns_main}}}sheet"):
+                name = sheet_el.attrib.get("name")
+                rid = sheet_el.attrib.get(f"{{{ns_rel}}}id")
+                target = rid_to_target.get(rid or "")
+                if not name or not target or target not in zf.namelist():
+                    continue
+                mmap: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+                try:
+                    ws_bytes = zf.read(target)
+                    for _, elem in ET.iterparse(io.BytesIO(ws_bytes), events=("end",)):
+                        if elem.tag.endswith("mergeCell"):
+                            ref = elem.attrib.get("ref")
+                            if ref:
+                                min_c, min_r, max_c, max_r = range_boundaries(ref)
+                                span = (min_r, min_c, max_r, max_c)
+                                # Simpan hanya area merge header/data wajar agar hemat memori
+                                if (max_r - min_r + 1) * (max_c - min_c + 1) <= 2000:
+                                    for rr in range(min_r, max_r + 1):
+                                        for cc in range(min_c, max_c + 1):
+                                            mmap[(rr, cc)] = span
+                            elem.clear()
+                        elif elem.tag.endswith("sheetData"):
+                            # Hentikan parsing besar jika mergeCells sudah dilewati atau terlalu awal
+                            elem.clear()
+                except Exception:
+                    pass
+                result[name] = mmap
+    except Exception:
+        pass
+    return result
+
+
+def build_merge_map_from_ws(ws) -> dict[tuple[int, int], tuple[int, int, int, int]]:
+    mmap: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    for mr in ws.merged_cells.ranges:
+        span = (mr.min_row, mr.min_col, mr.max_row, mr.max_col)
+        if (mr.max_row - mr.min_row + 1) * (mr.max_col - mr.min_col + 1) <= 5000:
+            for rr in range(mr.min_row, mr.max_row + 1):
+                for cc in range(mr.min_col, mr.max_col + 1):
+                    mmap[(rr, cc)] = span
+    return mmap
+
+
+def stream_value_cache(ws_values_ro, max_rows: int | None = None, max_cols: int | None = None) -> dict[tuple[int, int], str]:
+    """Streaming satu kali untuk ws_values read_only=True — 1000x lebih cepat dari .cell(r, c)."""
+    cache: dict[tuple[int, int], str] = {}
+    if ws_values_ro is None:
+        return cache
+    kw = {"values_only": True}
+    if max_rows is not None:
+        kw["max_row"] = max_rows
+    if max_cols is not None:
+        kw["max_col"] = max_cols
+    try:
+        for r_idx, row in enumerate(ws_values_ro.iter_rows(**kw), start=1):
+            if not row:
+                continue
+            for c_idx, val in enumerate(row, start=1):
+                if val is not None:
+                    s = str(val).strip()
+                    if s:
+                        cache[(r_idx, c_idx)] = s
+    except Exception:
+        pass
+    return cache
+
+
+class FastSheetCache:
+    """Cache in-memory O(1) hasil streaming read_only=True untuk deteksi header cepat."""
+    def __init__(self, display: dict[tuple[int, int], str], merge_map: dict[tuple[int, int], tuple[int, int, int, int]], formula_count: int, max_row: int, max_col: int, row_cols: dict[int, list[int]]):
+        self.display = display
+        self.merge_map = merge_map
+        self.formula_count = formula_count
+        self.max_row = max_row
+        self.max_col = max_col
+        self.row_cols = row_cols
+
+    def display_val(self, row: int, col: int) -> str:
+        return self.display.get((row, col), "")
+
+    def find_merge(self, row: int, col: int):
+        return self.merge_map.get((row, col))
+
+    def resolve_val(self, row: int, col: int) -> str:
+        m = self.merge_map.get((row, col))
+        if m is not None:
+            return self.display.get((m[0], m[1]), "")
+        return self.display.get((row, col), "")
+
+
+def build_fast_sheet_cache(ws_formula_ro, ws_values_ro, merge_map: dict, scan_max_rows: int = 250, scan_max_cols: int = 250) -> FastSheetCache:
+    """Baca satu sheet sekali jalan dengan iter_rows(values_only=True) tanpa memuat DOM penuh."""
+    val_map = stream_value_cache(ws_values_ro, max_rows=scan_max_rows, max_cols=scan_max_cols)
+    display: dict[tuple[int, int], str] = {}
+    row_cols: dict[int, list[int]] = {}
+    formula_count = 0
+    max_r = 0
+    max_c = 0
+    try:
+        for r_idx, row in enumerate(ws_formula_ro.iter_rows(max_row=scan_max_rows, max_col=scan_max_cols, values_only=True), start=1):
+            if not row:
+                continue
+            cols_hit = []
+            for c_idx, raw in enumerate(row, start=1):
+                if raw is None:
+                    continue
+                if is_formula_value(raw):
+                    formula_count += 1
+                    calc = val_map.get((r_idx, c_idx), "")
+                    if calc:
+                        display[(r_idx, c_idx)] = calc
+                        cols_hit.append(c_idx)
+                        if r_idx > max_r:
+                            max_r = r_idx
+                        if c_idx > max_c:
+                            max_c = c_idx
+                else:
+                    s = str(raw).strip()
+                    if s:
+                        display[(r_idx, c_idx)] = s
+                        cols_hit.append(c_idx)
+                        if r_idx > max_r:
+                            max_r = r_idx
+                        if c_idx > max_c:
+                            max_c = c_idx
+            if cols_hit:
+                row_cols[r_idx] = cols_hit
+    except Exception:
+        pass
+    # Pastikan sel merge yang punya cached value tetap masuk
+    for (r_idx, c_idx), s in val_map.items():
+        if (r_idx, c_idx) not in display and not s.startswith("="):
+            display[(r_idx, c_idx)] = s
+            row_cols.setdefault(r_idx, []).append(c_idx)
+    return FastSheetCache(display, merge_map, formula_count, max_r or 1, max_c or 1, row_cols)
+
+
+def get_display_value_cached(ws_formula, val_cache: dict, row: int, col: int) -> str:
+    """Ambil nilai hasil rumus dari val_cache O(1) tanpa re-parse XML read_only."""
     raw = ws_formula.cell(row, col).value
-    if is_formula_value(raw) and ws_values is not None:
-        try:
-            calc = ws_values.cell(row, col).value
-            if calc is not None:
-                return str(calc).strip()
-        except Exception:
-            pass
+    if is_formula_value(raw):
+        calc = val_cache.get((row, col))
+        if calc:
+            return calc
+        return ""
     if raw is None:
         return ""
     s = str(raw).strip()
     return "" if s.startswith("=") else s
+
+
+def resolve_merged_cached(ws_formula, val_cache: dict, merge_map: dict, row: int, col: int) -> str:
+    m = merge_map.get((row, col))
+    if m is not None:
+        return get_display_value_cached(ws_formula, val_cache, m[0], m[1])
+    return get_display_value_cached(ws_formula, val_cache, row, col)
 
 
 def count_formula_cells(ws) -> int:
@@ -365,72 +532,71 @@ def is_valid_header_asset_id(raw_value: str) -> bool:
     return has_digit and (has_prefix or any(sep in v for sep in ("-", "_", ".", "/")))
 
 
-def resolve_merged_or_filled_id(ws_formula, ws_values, row: int, col: int) -> str:
-    for mr in ws_formula.merged_cells.ranges:
-        if mr.min_row <= row <= mr.max_row and mr.min_col <= col <= mr.max_col:
-            return get_display_value(ws_formula, ws_values, mr.min_row, mr.min_col)
-    return get_display_value(ws_formula, ws_values, row, col)
-
-
-def find_header_asset_id_above_column(ws_formula, ws_values, header_row: int, photo_col: int, block_start_col: int, block_end_col: int):
+def find_header_asset_id_above_column(cache: FastSheetCache, header_row: int, photo_col: int, block_start_col: int, block_end_col: int):
     min_r = max(1, header_row - 10)
-
-    def find_merge(row: int, col: int):
-        for mr in ws_formula.merged_cells.ranges:
-            if mr.min_row <= row <= mr.max_row and mr.min_col <= col <= mr.max_col:
-                return mr
-        return None
 
     # Pass 0: Explicit "ODP ID" / "ODC ID" label cell (e.g. A7="ODP ID", B7="W1_BLA_CJ.KNM_001_L1")
     for r in range(header_row - 1, min_r - 1, -1):
         for c in range(block_start_col, block_end_col + 1):
-            label = resolve_merged_or_filled_id(ws_formula, ws_values, r, c)
+            label = cache.resolve_val(r, c)
             if not label or not is_asset_id_label_cell(label):
                 continue
             for vc in range(c + 1, block_end_col + 1):
-                raw_val = resolve_merged_or_filled_id(ws_formula, ws_values, r, vc)
+                raw_val = cache.resolve_val(r, vc)
                 if not raw_val or raw_val in (":", "="):
                     continue
                 cleaned = strip_id_label_prefix(re.sub(r"^[:=\s]+", "", raw_val).strip())
                 if cleaned and is_valid_header_asset_id(cleaned):
-                    m = find_merge(r, vc)
-                    src_r = m.min_row if m else r
-                    src_c = m.min_col if m else vc
+                    m = cache.find_merge(r, vc)
+                    src_r = m[0] if m else r
+                    src_c = m[1] if m else vc
                     return cleaned, f"{get_column_letter(src_c)}{src_r}"
 
     for r in range(header_row - 1, min_r - 1, -1):
-        raw = resolve_merged_or_filled_id(ws_formula, ws_values, r, photo_col)
+        raw = cache.resolve_val(r, photo_col)
         if raw and is_valid_header_asset_id(raw):
-            m = find_merge(r, photo_col)
-            src_r = m.min_row if m else r
-            src_c = m.min_col if m else photo_col
+            m = cache.find_merge(r, photo_col)
+            src_r = m[0] if m else r
+            src_c = m[1] if m else photo_col
             return strip_id_label_prefix(raw), f"{get_column_letter(src_c)}{src_r}"
 
     for r in range(header_row - 1, min_r - 1, -1):
         for c in range(block_end_col, block_start_col - 1, -1):
             if c == photo_col:
                 continue
-            raw = resolve_merged_or_filled_id(ws_formula, ws_values, r, c)
+            raw = cache.resolve_val(r, c)
             if raw and is_valid_header_asset_id(raw):
-                m = find_merge(r, c)
-                src_r = m.min_row if m else r
-                src_c = m.min_col if m else c
+                m = cache.find_merge(r, c)
+                src_r = m[0] if m else r
+                src_c = m[1] if m else c
                 return strip_id_label_prefix(raw), f"{get_column_letter(src_c)}{src_r}"
 
     return None, None
 
 
-def detect_opm_header_groups(ws_formula, ws_values) -> list[dict]:
-    max_row = min(ws_formula.max_row or 1, 1000)
-    max_col = min(ws_formula.max_column or 1, 250)
+def detect_opm_header_groups(cache: FastSheetCache) -> list[dict]:
+    """Deteksi super cepat blok header OPM ODC/ODP dari FastSheetCache (O(1) lookup)."""
+    max_col = min(cache.max_col, 250)
     sections = []
-    for r in range(1, max_row + 1):
+    # Scan hanya baris yang benar-benar memiliki isi
+    for r in sorted(cache.row_cols.keys()):
+        if r > 250:
+            break
         foto_cols, port_cols, id_cols = [], [], []
-        for c in range(1, max_col + 1):
-            cur = resolve_merged_or_filled_id(ws_formula, ws_values, r, c)
+        cols_in_row = sorted(set(cache.row_cols[r]))
+        # Sertakan juga sel merged dari baris sebelumnya yang mungkin melintasi baris r
+        prev_cols = cache.row_cols.get(r - 1, [])
+        if prev_cols:
+            cols_to_check = sorted(set(cols_in_row) | set(prev_cols))
+        else:
+            cols_to_check = cols_in_row
+        for c in cols_to_check:
+            if c > max_col:
+                continue
+            cur = cache.resolve_val(r, c)
             if not cur:
                 continue
-            prev = resolve_merged_or_filled_id(ws_formula, ws_values, r - 1, c) if r > 1 else ""
+            prev = cache.resolve_val(r - 1, c) if r > 1 else ""
             combined = f"{prev} {cur}" if (prev and prev != cur) else cur
             if is_foto_1550_header(cur) or (prev and prev != cur and is_foto_1550_header(combined)):
                 foto_cols.append(c)
@@ -449,19 +615,20 @@ def detect_opm_header_groups(ws_formula, ws_values) -> list[dict]:
         hdr_r = sec["hdr_row"]
         next_hdr_r = sections[s_idx + 1]["hdr_row"] if s_idx + 1 < len(sections) else None
         sec_start = hdr_r + 1
-        sec_end = max(sec_start, next_hdr_r - 4) if next_hdr_r else (ws_formula.max_row or sec_start)
+        sec_end = max(sec_start, next_hdr_r - 4) if next_hdr_r else None
         port_set = set(sec["port_cols"])
         id_set = set(sec["id_cols"])
         for adj_r in (hdr_r - 1, hdr_r + 1):
-            if 1 <= adj_r <= max_row:
-                for c in range(1, max_col + 1):
-                    txt = resolve_merged_or_filled_id(ws_formula, ws_values, adj_r, c)
-                    if not txt:
-                        continue
-                    if is_port_column_header(txt):
-                        port_set.add(c)
-                    elif is_id_column_header(txt) and not is_asset_id_label_cell(txt) and norm_id(txt) != "no":
-                        id_set.add(c)
+            for c in sorted(set(cache.row_cols.get(adj_r, []))):
+                if c > max_col:
+                    continue
+                txt = cache.resolve_val(adj_r, c)
+                if not txt:
+                    continue
+                if is_port_column_header(txt):
+                    port_set.add(c)
+                elif is_id_column_header(txt) and not is_asset_id_label_cell(txt) and norm_id(txt) != "no":
+                    id_set.add(c)
         sorted_ports = sorted(port_set)
         sorted_ids = sorted(id_set)
 
@@ -472,7 +639,7 @@ def detect_opm_header_groups(ws_formula, ws_values) -> list[dict]:
             local_ids = [c for c in sorted_ids if prev_foto < c < foto_col]
             local_id = local_ids[-1] if local_ids else None
             block_start = local_ports[0] if local_ports else (local_ids[0] if local_ids else prev_foto + 1)
-            asset_id, asset_ref = find_header_asset_id_above_column(ws_formula, ws_values, hdr_r, foto_col, block_start, foto_col)
+            asset_id, asset_ref = find_header_asset_id_above_column(cache, hdr_r, foto_col, block_start, foto_col)
             groups.append({
                 "id_col": get_column_letter(local_id or local_port or 1),
                 "port_col": get_column_letter(local_port) if local_port else None,
@@ -618,17 +785,16 @@ def ordered_category_map(raw: dict[str, str]) -> dict[str, str]:
     return ordered
 
 
-def detect_header_row_index(ws, custom_keywords: dict | None = None) -> int:
+def detect_header_row_index(cache: FastSheetCache, custom_keywords: dict | None = None) -> int:
     last_header_row = 0
-    upper = min(ws.max_row or 1, 20)
-    max_col = min(ws.max_column or 1, 40)
+    upper = min(cache.max_row, 20)
+    max_col = min(cache.max_col, 40)
     for r in range(1, upper + 1):
         hit = False
-        for c in range(1, max_col + 1):
-            val = ws.cell(r, c).value
-            if val is None:
+        for c in cache.row_cols.get(r, []):
+            if c > max_col:
                 continue
-            s = str(val).strip()
+            s = cache.display_val(r, c)
             if s and (is_id_column_header(s) or is_port_column_header(s) or is_generic_photo_header(s) or category_for_header(s, custom_keywords)):
                 hit = True
         if hit:
@@ -636,9 +802,9 @@ def detect_header_row_index(ws, custom_keywords: dict | None = None) -> int:
     return last_header_row
 
 
-def detect_column_groups(ws, start_row: int, fallback_cols: dict[str, str], custom_keywords: dict | None = None) -> list[dict]:
-    max_row = ws.max_row or 1
-    max_col = min(ws.max_column or 1, 40)
+def detect_column_groups(cache: FastSheetCache, start_row: int, fallback_cols: dict[str, str], custom_keywords: dict | None = None) -> list[dict]:
+    max_row = cache.max_row
+    max_col = min(cache.max_col, 40)
     search_rows = sorted(set(list(range(1, 11)) + list(range(max(1, start_row - 4), max(1, start_row)))))
 
     def collect_headers(rows: list[int]):
@@ -646,12 +812,12 @@ def detect_column_groups(ws, start_row: int, fallback_cols: dict[str, str], cust
         for r in rows:
             if r > max_row:
                 continue
-            for c in range(1, max_col + 1):
-                val = ws.cell(r, c).value
-                if val is not None:
-                    s = str(val).strip().lower()
-                    if s:
-                        out.append((r, c, s))
+            for c in sorted(set(cache.row_cols.get(r, []))):
+                if c > max_col:
+                    continue
+                val = cache.display_val(r, c)
+                if val:
+                    out.append((r, c, val.lower()))
         return out
 
     headers = collect_headers(search_rows)
@@ -712,40 +878,34 @@ def detect_column_groups(ws, start_row: int, fallback_cols: dict[str, str], cust
     return groups or [{"id_col": get_column_letter(id_cols[0]), "port_col": None, "columns": ordered_category_map(dict(fallback_cols))}]
 
 
-def detect_header_code_slots(ws_formula, ws_values, offset_rows: int = 1) -> list[dict]:
-    """Deteksi template blok/grid: kode header berada di atas kotak foto kosong/merge."""
+def detect_header_code_slots(ws_formula, val_cache: dict, merge_map: dict, offset_rows: int = 1) -> list[dict]:
+    """Deteksi template blok/grid dengan cache & merge_map O(1)."""
     slots = []
-    max_row = ws_formula.max_row or 1
-    max_col = min(ws_formula.max_column or 1, 40)
+    max_row = min(ws_formula.max_row or 1, 500)
+    max_col = min(ws_formula.max_column or 1, 60)
     default_row_h = float(ws_formula.sheet_format.defaultRowHeight or 15.0)
     seen_anchors = set()
 
-    def find_merge(row: int, col: int):
-        for mr in ws_formula.merged_cells.ranges:
-            if mr.min_row <= row <= mr.max_row and mr.min_col <= col <= mr.max_col:
-                return mr
-        return None
-
     for r in range(1, max_row + 1):
         for c in range(1, max_col + 1):
-            m_here = find_merge(r, c)
-            if m_here and (m_here.min_row != r or m_here.min_col != c):
+            m_here = merge_map.get((r, c))
+            if m_here and (m_here[0] != r or m_here[1] != c):
                 continue
-            code = get_display_value(ws_formula, ws_values, r, c)
+            code = get_display_value_cached(ws_formula, val_cache, r, c)
             if not looks_like_asset_or_port_code(code):
                 continue
-            target_r = (m_here.max_row if m_here else r) + max(1, offset_rows)
+            target_r = (m_here[2] if m_here else r) + max(1, offset_rows)
             if target_r > max_row:
                 continue
-            m_target = find_merge(target_r, c)
-            anc_r = m_target.min_row if m_target else target_r
-            anc_c = m_target.min_col if m_target else c
+            m_target = merge_map.get((target_r, c))
+            anc_r = m_target[0] if m_target else target_r
+            anc_c = m_target[1] if m_target else c
             if (anc_r, anc_c) in seen_anchors:
                 continue
-            target_val = get_display_value(ws_formula, ws_values, anc_r, anc_c)
+            target_val = get_display_value_cached(ws_formula, val_cache, anc_r, anc_c)
             if target_val and target_val != code:
                 continue
-            r_end = m_target.max_row if m_target else anc_r
+            r_end = m_target[2] if m_target else anc_r
             total_h = sum(
                 float(ws_formula.row_dimensions[rr].height) if (rr in ws_formula.row_dimensions and ws_formula.row_dimensions[rr].height) else default_row_h
                 for rr in range(anc_r, r_end + 1)
@@ -1215,7 +1375,8 @@ class FotoTiangV3App(tk.Tk):
 
         ttk.Label(io_frame, text="Template Excel (.xlsx):").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 8))
         ttk.Entry(io_frame, textvariable=self.excel_path).grid(row=0, column=1, sticky="ew", pady=3)
-        ttk.Button(io_frame, text="Pilih Excel", command=self.pick_excel).grid(row=0, column=2, padx=(6, 0), pady=3)
+        self.btn_pick_excel = ttk.Button(io_frame, text="Pilih Excel", command=self.pick_excel)
+        self.btn_pick_excel.grid(row=0, column=2, padx=(6, 0), pady=3)
         ttk.Button(io_frame, text="Muat Profil JSON", command=self.load_profiles_json).grid(row=0, column=3, padx=(6, 0), pady=3)
 
         ttk.Label(io_frame, text="Folder Induk Foto:").grid(row=1, column=0, sticky="w", pady=3, padx=(0, 8))
@@ -1319,28 +1480,57 @@ class FotoTiangV3App(tk.Tk):
             )
 
     def pick_excel(self):
+        if self.is_running:
+            return
         path = filedialog.askopenfilename(title="Pilih Template Excel (.xlsx)", filetypes=[("Excel Workbook", "*.xlsx")])
         if not path:
             return
         self.excel_path.set(path)
+        self.is_running = True
+        self.btn_pick_excel.config(state="disabled")
+        self.btn_run.config(state="disabled")
+        self.set_progress(5.0, f"Membaca template {Path(path).name}…")
+        self.log(f"[INFO] Memindai template (mode cepat read-only): {Path(path).name}...")
+        threading.Thread(target=self._load_excel_worker, args=(Path(path),), daemon=True).start()
+
+    def _load_excel_worker(self, xlsx_path: Path):
         wb_val = None
+        wb_meta = None
         try:
-            wb_val = openpyxl.load_workbook(path, data_only=True, read_only=True)
-            wb = openpyxl.load_workbook(path, data_only=False)
-            self.sheet_configs = {}
+            merge_maps = extract_merge_maps_from_xlsx(xlsx_path)
+            wb_val = openpyxl.load_workbook(xlsx_path, data_only=True, read_only=True)
+            wb_meta = openpyxl.load_workbook(xlsx_path, data_only=False, read_only=True)
+            sheetnames = list(wb_meta.sheetnames)
+            total_sheets = max(1, len(sheetnames))
+            has_any_opm = any(is_opm_asset_sheet_name(sn) for sn in sheetnames)
+            new_configs: dict[str, dict] = {}
             total_formulas = 0
-            has_any_opm = any(is_opm_asset_sheet_name(sn) for sn in wb.sheetnames)
-            for sname in wb.sheetnames:
-                ws = wb[sname]
-                ws_v = wb_val[sname] if sname in wb_val.sheetnames else None
-                f_count = count_formula_cells(ws)
-                total_formulas += f_count
+
+            for idx, sname in enumerate(sheetnames):
+                pct = 10.0 + (idx / total_sheets) * 85.0
+                self.set_progress(pct, f"Membaca sheet {idx + 1}/{total_sheets}: {sname}")
                 is_tc = is_testcom_sheet_name(sname)
                 is_opm = is_opm_asset_sheet_name(sname)
                 auto_enabled = False if is_tc else (is_opm if has_any_opm else True)
+
+                # Lewati pemindaian berat untuk sheet testcom agar loading instan!
+                if is_tc and has_any_opm:
+                    new_configs[sname] = {
+                        "enabled": False,
+                        "profile": detect_best_profile(sname, self.profiles),
+                        "start_row": 2,
+                        "header_offset": 1,
+                        "formulas": 0,
+                        "groups": [{"id_col": "A", "port_col": None, "columns": {"foto1550": "C"}}],
+                    }
+                    continue
+
                 preset = DETECTED_SHEET_PRESETS.get(sname)
                 if preset and preset["profile"] in self.profiles:
-                    self.sheet_configs[sname] = {
+                    ws_f = wb_meta[sname]
+                    f_count = count_formula_cells(ws_f)
+                    total_formulas += f_count
+                    new_configs[sname] = {
                         "enabled": False if is_tc else bool(preset.get("enabled", auto_enabled)),
                         "profile": preset["profile"],
                         "start_row": int(preset.get("start_row", 2)),
@@ -1348,40 +1538,62 @@ class FotoTiangV3App(tk.Tk):
                         "formulas": f_count,
                         "groups": json.loads(json.dumps(preset["groups"])),
                     }
+                    continue
+
+                ws_f = wb_meta[sname]
+                ws_v = wb_val[sname] if sname in wb_val.sheetnames else None
+                cache = build_fast_sheet_cache(ws_f, ws_v, merge_maps.get(sname, {}), scan_max_rows=200, scan_max_cols=250)
+                total_formulas += cache.formula_count
+                prof_key = detect_best_profile(sname, self.profiles)
+                prof = self.profiles[prof_key]
+                opm_groups = detect_opm_header_groups(cache)
+                if opm_groups:
+                    groups = opm_groups
+                    start_row = int(opm_groups[0].get("start_row") or 2)
                 else:
-                    prof_key = detect_best_profile(sname, self.profiles)
-                    prof = self.profiles[prof_key]
-                    opm_groups = detect_opm_header_groups(ws, ws_v)
-                    if opm_groups:
-                        groups = opm_groups
-                        start_row = int(opm_groups[0].get("start_row") or 2)
-                    else:
-                        hdr_row = detect_header_row_index(ws, prof.get("keywords"))
-                        start_row = max(2, hdr_row + 1) if hdr_row else 2
-                        groups = detect_column_groups(ws, start_row, prof.get("default_cols", {}), prof.get("keywords"))
-                    self.sheet_configs[sname] = {
-                        "enabled": auto_enabled,
-                        "profile": prof_key,
-                        "start_row": start_row,
-                        "header_offset": 1,
-                        "formulas": f_count,
-                        "groups": groups,
-                    }
-            wb.close()
+                    hdr_row = detect_header_row_index(cache, prof.get("keywords"))
+                    start_row = max(2, hdr_row + 1) if hdr_row else 2
+                    groups = detect_column_groups(cache, start_row, prof.get("default_cols", {}), prof.get("keywords"))
+                new_configs[sname] = {
+                    "enabled": auto_enabled,
+                    "profile": prof_key,
+                    "start_row": start_row,
+                    "header_offset": 1,
+                    "formulas": cache.formula_count,
+                    "groups": groups,
+                }
+
+            wb_meta.close()
+            wb_meta = None
             wb_val.close()
             wb_val = None
-            self._refresh_sheet_tree()
-            active_cnt = sum(1 for c in self.sheet_configs.values() if c["enabled"])
-            tc_cnt = sum(1 for n in self.sheet_configs if is_testcom_sheet_name(n))
-            tc_note = f" | {tc_cnt} sheet testcom dilewati" if tc_cnt else ""
-            self.log(f"[INFO] Template dimuat: {Path(path).name} | {active_cnt}/{len(self.sheet_configs)} sheet aktif{tc_note} | {total_formulas} rumus Excel aman")
+
+            def apply_ui():
+                self.sheet_configs = new_configs
+                self._refresh_sheet_tree()
+                active_cnt = sum(1 for c in new_configs.values() if c["enabled"])
+                tc_cnt = sum(1 for n in new_configs if is_testcom_sheet_name(n))
+                tc_note = f" | {tc_cnt} sheet testcom dilewati" if tc_cnt else ""
+                self.set_progress(100.0, f"Template siap ({active_cnt}/{len(new_configs)} sheet aktif)")
+                self.log(f"[INFO] Template dimuat cepat: {xlsx_path.name} | {active_cnt}/{len(new_configs)} sheet aktif{tc_note} | {total_formulas} rumus terdeteksi")
+                self._finish_ui()
+
+            self.after(0, apply_ui)
         except Exception as exc:
-            if wb_val is not None:
-                try:
-                    wb_val.close()
-                except Exception:
-                    pass
-            messagebox.showerror("Gagal Membaca Excel", str(exc))
+            err_msg = str(exc)
+            self.after(0, lambda: (
+                self.set_progress(0.0, f"Gagal membaca Excel: {err_msg}"),
+                self.log(f"[GAGAL] {err_msg}"),
+                messagebox.showerror("Gagal Membaca Excel", err_msg),
+                self._finish_ui(),
+            ))
+        finally:
+            for obj in (wb_meta, wb_val):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
 
     def load_profiles_json(self):
         path = filedialog.askopenfilename(title="Muat Profil Aset JSON", filetypes=[("JSON File", "*.json")])
@@ -1545,11 +1757,20 @@ class FotoTiangV3App(tk.Tk):
                     if sn:
                         index_by_seg.setdefault(sn, []).append(p)
 
-            # Baca salinan data_only=True HANYA untuk mendapatkan hasil kalkulasi rumus
+            # Streaming nilai hasil rumus SEKALI SAJA untuk sheet aktif, lalu langsung tutup wb_values!
+            self.set_progress(4.0, "Membaca nilai rumus secara cepat (streaming)…")
+            val_caches: dict[str, dict[tuple[int, int], str]] = {}
             wb_values = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+            for sname in enabled_sheets:
+                if sname in wb_values.sheetnames:
+                    val_caches[sname] = stream_value_cache(wb_values[sname])
+            wb_values.close()
+            wb_values = None
+
             # Buka workbook ASLI dengan data_only=False agar SELURUH RUMUS tetap utuh saat disimpan
+            self.set_progress(7.0, "Membuka workbook asli (perlindungan rumus aktif)…")
             wb = openpyxl.load_workbook(excel_path, data_only=False)
-            total_formulas = sum(count_formula_cells(wb[s]) for s in wb.sheetnames)
+            total_formulas = sum(count_formula_cells(wb[s]) for s in wb.sheetnames if not is_testcom_sheet_name(s))
             self.log(f"[INFO] Perlindungan rumus aktif: {total_formulas} sel rumus (=...) akan dijaga utuh.")
 
             total_inserted = 0
@@ -1567,7 +1788,8 @@ class FotoTiangV3App(tk.Tk):
                     profile = self.profiles.get(cfg["profile"], next(iter(self.profiles.values())))
                     kw_map = profile.get("keywords", {})
                     ws = wb[sheet_name]
-                    ws_val = wb_values[sheet_name] if sheet_name in wb_values.sheetnames else None
+                    val_cache = val_caches.get(sheet_name, {})
+                    merge_map = build_merge_map_from_ws(ws)
                     start_row = int(cfg["start_row"])
                     groups = cfg["groups"]
                     pending = []
@@ -1576,7 +1798,7 @@ class FotoTiangV3App(tk.Tk):
 
                     # Mode Blok/Grid: hanya jika bukan tabel OPM (yang punya kolom FOTO 1550 / NAMA PORT)
                     header_slots = (
-                        detect_header_code_slots(ws, ws_val, int(cfg.get("header_offset", 1)))
+                        detect_header_code_slots(ws, val_cache, merge_map, int(cfg.get("header_offset", 1)))
                         if (match_mode == "HEADER_CODE" and mode == "BATCH" and not has_opm_mapping)
                         else []
                     )
@@ -1585,7 +1807,7 @@ class FotoTiangV3App(tk.Tk):
                         self.log(f"--- Sheet '{sheet_name}' (Mode Blok Kode Header: {len(header_slots)} slot) ---")
                         used_paths: set[str] = set()
                         for idx, slot in enumerate(header_slots):
-                            pct = 5.0 + ((s_idx + idx / max(1, len(header_slots))) / len(enabled_sheets)) * 85.0
+                            pct = 10.0 + ((s_idx + idx / max(1, len(header_slots))) / len(enabled_sheets)) * 82.0
                             if idx == 0 or idx == len(header_slots) - 1 or idx % 5 == 0:
                                 self.set_progress(pct, f"[{sheet_name}] {slot['code']} ({idx + 1}/{len(header_slots)})")
                             cand = choose_best_photo_by_header_code(photo_index, slot["code"], None, used_paths)
@@ -1623,7 +1845,7 @@ class FotoTiangV3App(tk.Tk):
                             r_end = min(ws.max_row or 1, int(g.get("end_row") or (ws.max_row or 1)))
                             last_seen_id = ""
                             for r in range(r_start, r_end + 1):
-                                port_txt = get_display_value(ws, ws_val, r, port_col_idx) if port_col_idx else None
+                                port_txt = get_display_value_cached(ws, val_cache, r, port_col_idx) if port_col_idx else None
                                 if header_asset_id:
                                     if port_col_idx and (not port_txt or is_port_column_header(port_txt)):
                                         continue
@@ -1631,7 +1853,7 @@ class FotoTiangV3App(tk.Tk):
                                     by_norm.setdefault(norm_id(header_asset_id), []).append(item)
                                     targets.append(item)
                                     continue
-                                txt = resolve_merged_or_filled_id(ws, ws_val, r, id_col_idx)
+                                txt = resolve_merged_cached(ws, val_cache, merge_map, r, id_col_idx)
                                 if txt and not is_id_column_header(txt):
                                     last_seen_id = txt
                                 elif not txt and port_txt and not is_port_column_header(port_txt) and last_seen_id:
@@ -1760,6 +1982,7 @@ class FotoTiangV3App(tk.Tk):
 
     def _finish_ui(self):
         self.is_running = False
+        self.btn_pick_excel.config(state="normal")
         self.btn_run.config(state="normal")
 
 

@@ -5,12 +5,15 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  FileCode2,
   FileSpreadsheet,
   FolderOpen,
   Image as ImageIcon,
+  Monitor,
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Smartphone,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -23,6 +26,7 @@ import type {
   SheetConfig,
 } from '../types/app';
 import { formatCategoryLabel } from '../lib/defaultProfiles';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 type RowFilter = 'all' | 'complete' | 'missing' | 'manual';
 
@@ -54,6 +58,7 @@ interface WorkspaceViewProps {
   onUpdateSettings: (partial: Partial<ProcessSettings>) => void;
   onExportExcel: () => void;
   onInspectCell: (cell: CellMatchResult) => void;
+  onDownloadPython: () => void;
   onGoToMapping: () => void;
   onGoToPython: () => void;
 }
@@ -78,17 +83,20 @@ export function WorkspaceView({
   onUpdateSettings,
   onExportExcel,
   onInspectCell,
+  onDownloadPython,
   onGoToMapping,
   onGoToPython,
 }: WorkspaceViewProps) {
   const excelInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   const [filter, setFilter] = useState<RowFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeSheetFilter, setActiveSheetFilter] = useState<string>('ALL');
   const [showLogs, setShowLogs] = useState(false);
+  const [showIOSHint, setShowIOSHint] = useState(false);
   const [dragExcel, setDragExcel] = useState(false);
 
   const enabledSheets = useMemo(() => sheets.filter((s) => s.enabled), [sheets]);
@@ -342,7 +350,7 @@ export function WorkspaceView({
                       onClick={onGoToPython}
                       className="font-semibold underline"
                     >
-                      Skrip Python v3.0
+                      Skrip Python v3.4
                     </button>
                     .
                   </span>
@@ -636,35 +644,127 @@ export function WorkspaceView({
                 <p className="font-mono text-xs font-medium text-[#0F4C81]">03</p>
                 <h3 className="mt-1 text-sm font-semibold text-[#0F172A]">Pratinjau &amp; Unduh</h3>
                 <p className="mt-1 text-xs leading-relaxed text-[#64748B]">
-                  Klik sel mana pun untuk mengganti foto yang kurang, lalu unduh 1 file <span className="font-mono">.xlsx</span> atau kode Python v3.0.
+                  Klik sel mana pun untuk mengganti foto yang kurang, lalu unduh 1 file <span className="font-mono">.xlsx</span> atau kode Python v3.4.
                 </p>
               </div>
             </div>
 
-            <div className="mt-8 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4">
-              <h3 className="text-xs font-semibold text-[#0F172A]">
-                Kenapa file Excel (.xlsx) tidak bisa langsung dilampirkan di chat?
-              </h3>
-              <p className="mt-1 text-xs leading-relaxed text-[#475569]">
-                Kotak lampiran chat hanya menerima teks dan gambar, bukan file biner <span className="font-mono">.xlsx</span>. Unggah file Excel Anda langsung pada panel <strong>1. Template Excel</strong> di sebelah kiri — aplikasi akan membedah struktur seluruh sheet dan menyinkronkannya otomatis ke tab <strong>Pemetaan Excel</strong> serta <strong>Skrip Python v3.0</strong>.
+            {/* Primary CTA */}
+            <div className="mt-7 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => excelInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F4C81] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63] whitespace-nowrap shrink-0"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Unggah Template .xlsx Sekarang
+              </button>
+              <button
+                type="button"
+                onClick={onDownloadSampleTemplate}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Unduh Contoh Template
+              </button>
+            </div>
+
+            {/* Rilis Aplikasi: PWA / Android & Desktop Windows .exe */}
+            <div className="mt-8 border-t border-[#E2E8F0] pt-6">
+              <h2 className="text-sm font-semibold text-[#0F172A]">
+                Rilis Aplikasi — Web/PWA &amp; Desktop Windows (.exe)
+              </h2>
+              <p className="mt-1 text-xs text-[#64748B]">
+                Semua versi menjalankan pencocokan foto dan ekspor Excel secara lokal dengan perlindungan rumus yang sama.
               </p>
-              <div className="mt-3 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => excelInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F4C81] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63] whitespace-nowrap shrink-0"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  Unggah Template .xlsx Sekarang
-                </button>
-                <button
-                  type="button"
-                  onClick={onDownloadSampleTemplate}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Unduh Contoh Template
-                </button>
+
+              <div className="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                {/* Versi Web / PWA / Android */}
+                <div className="flex flex-col justify-between rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Smartphone className="h-4 w-4 text-[#0F4C81]" />
+                      <h3 className="text-xs font-semibold text-[#0F172A]">
+                        Web &amp; Android (PWA)
+                      </h3>
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-[#475569]">
+                      Dapat dipasang langsung ke layar utama HP Android/iOS dan bekerja offline. Untuk file <span className="font-mono">.apk</span>, masukkan URL hasil Publish ke <span className="font-mono">pwabuilder.com</span>.
+                    </p>
+                  </div>
+
+                  <div className="mt-4">
+                    {isInstalled ? (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D]">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Terpasang sebagai aplikasi
+                      </span>
+                    ) : isInstallable ? (
+                      <button
+                        type="button"
+                        onClick={install}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F4C81] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63] whitespace-nowrap shrink-0"
+                      >
+                        <Smartphone className="h-3.5 w-3.5" />
+                        Pasang App (PWA)
+                      </button>
+                    ) : isIOS ? (
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowIOSHint((prev) => !prev)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                        >
+                          <Smartphone className="h-3.5 w-3.5 text-[#0F4C81]" />
+                          Cara Pasang di iOS
+                        </button>
+                        {showIOSHint && (
+                          <p className="text-[11px] leading-relaxed text-[#475569]">
+                            Ketuk <strong>Bagikan (Share)</strong> di Safari → pilih <strong>Tambahkan ke Layar Utama</strong>.
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#64748B]">
+                        Buka di Chrome/Edge lalu pilih menu <strong>Install App</strong> atau tombol <strong>Pasang App</strong> di header.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Versi Desktop Windows EXE */}
+                <div className="flex flex-col justify-between rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Monitor className="h-4 w-4 text-[#0F4C81]" />
+                      <h3 className="text-xs font-semibold text-[#0F172A]">
+                        Desktop Windows (.exe · v3.4)
+                      </h3>
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-[#475569]">
+                      Build otomatis tersedia di GitHub: tab <strong>Actions</strong> → <strong>Build Windows EXE</strong> → unduh artifact <span className="font-mono text-[11px]">FotoTiangStudio-Windows-EXE</span> (dukungan HEIC &amp; GUI desktop).
+                    </p>
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onDownloadPython}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F4C81] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#0B3A63] whitespace-nowrap shrink-0"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Unduh .py (v3.4)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onGoToPython}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-medium text-[#0F172A] transition-colors hover:bg-[#F1F5F9] whitespace-nowrap shrink-0"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" />
+                      Panduan Build .exe
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

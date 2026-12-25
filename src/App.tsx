@@ -32,6 +32,7 @@ import { ProfilesView } from './components/ProfilesView';
 import { PythonScriptView } from './components/PythonScriptView';
 import { PhotoPickerModal } from './components/PhotoPickerModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { generatePythonV3Script } from './lib/pythonGenerator';
 
 const DEFAULT_SETTINGS: ProcessSettings = {
   mode: 'BATCH',
@@ -286,6 +287,13 @@ export default function App() {
     }
   }, [showToast]);
 
+  const handleDownloadPython = useCallback(() => {
+    const code = generatePythonV3Script(profiles, sheets, excelFileName);
+    const blob = new Blob([code], { type: 'text/x-python;charset=utf-8' });
+    triggerDownload(blob, 'foto_tiang_v3_4.py');
+    showToast('Skrip Python foto_tiang_v3_4.py diunduh.');
+  }, [profiles, sheets, excelFileName, showToast]);
+
   const handleExportProfilesJson = useCallback(() => {
     const asDict: Record<
       string,
@@ -423,6 +431,7 @@ export default function App() {
             }
             onExportExcel={handleExportExcel}
             onInspectCell={(cell) => setInspectedCell(cell)}
+            onDownloadPython={handleDownloadPython}
             onGoToMapping={() => setActiveTab('mapping')}
             onGoToPython={() => setActiveTab('python')}
           />
